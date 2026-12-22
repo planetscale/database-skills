@@ -80,12 +80,12 @@ Two supported paths. Check source extensions against the profile's Extensions ta
 
 An **external shard** connects the Neki branch to a PostgreSQL 13+ source over TLS, or to a PlanetScale Postgres branch in the same organization. The application stays online, with a short pause in writes at the switch.
 
-1. Add the destination shards, then add the source under **Clusters** > **External shards** or with `pscale branch external-shard create`.
+1. Add the destination shards, then add the source under **Clusters** > **External shards** or with `pscale branch external-shard create` (`pscale` v0.367.0 or later).
 2. Update the data topology so the router sends queries for the imported tables to the external shard.
-3. Run `__neki.move_tables_create` with `"dry_run": true`, then again without it.
+3. Run `__neki.move_tables_create` with `"dry_run": true` and check its reverse replication findings. A passing dry run doesn't guarantee you can switch back. Then run it again without `dry_run`.
 4. Verify reads and writes on Neki as the application role, then point clients at Neki. The source still serves them until the switch.
 5. Once every stream is `streaming`, run a differ (see above), then `workflow_switch_traffic` with `enable_reverse_replication`.
-6. When rollback is no longer needed, run `workflow_complete`. Remove the external shard from the data topology before deleting it.
+6. When rollback is no longer needed, run `workflow_complete`. Remove the external shard from the current data topology (`__neki.get_data_topology()`) before deleting it. An older copy can route queries back to the source.
 
 The source needs `wal_level = logical`, an import role that can replicate, and a primary key or a unique index on `NOT NULL` columns for each imported table. Reverse replication also needs that role to set `session_replication_role`. Every destination profile must be `PS-10` or larger. Don't change the schema of imported tables until the import is complete. See the [import overview](https://planetscale.com/docs/neki/imports/overview) for grants, network access, and provider guides.
 
