@@ -6,7 +6,7 @@ tags: neki, resharding, movetables, migration, differ, workflows, import
 
 # Data Migration and Resharding in Neki
 
-Docs: https://planetscale.com/docs/neki/data-migration · https://planetscale.com/docs/neki/replication · https://planetscale.com/docs/neki/imports/postgres
+Docs: https://planetscale.com/docs/neki/data-migration · https://planetscale.com/docs/neki/replication · https://planetscale.com/docs/neki/imports/overview · https://planetscale.com/docs/neki/imports/postgres
 
 Neki moves data online with the **Replicator**: it copies existing rows, then streams source changes to the target until you switch traffic. The source keeps serving until cutover.
 
@@ -14,7 +14,7 @@ Neki moves data online with the **Replicator**: it copies existing rows, then st
 
 | Workflow | What changes |
 | --- | --- |
-| **MoveTables** | Move selected tables to another database, or to a shard group whose shards are not the source shards |
+| **MoveTables** | Move selected tables to another database, or to a shard group whose shards are not the source shards. Also imports tables from an external shard |
 | **Reshard** | Redistribute declared tables from one source shard group into a target shard group in the same database. This is how you shard an imported unsharded database, or increase or decrease the number of shards for sharded tables.
 
 During Platform Preview these are driven by **SQL metafunctions on a router** (no dashboard or CLI workflow). Mutations require the `neki_operator` role; status and report functions require `neki_viewer`. A workflow keeps running after the SQL session that created it disconnects.
@@ -57,7 +57,16 @@ A **differ** compares source and target rows. Approve cutover only when the repo
 
 ## Cutover details
 
-A staged switch moves non-primary reads (`replica`/`rdonly`) first, then writes. During a write switch Neki buffers affected queries, stops new source writes to the moving tables, waits for changes to reach the target, then updates topology. It also synchronizes owned sequences to the maximum value on the target before switching. **Reversing a write switch is not a documented Platform Preview rollback path** — don't plan cutover around it.
+A staged switch moves non-primary reads (`replica`/`rdonly`) first, then writes. During a write switch Neki buffers affected queries, stops new source writes to the moving tables, waits for changes to reach the target, then updates topology. It also synchronizes owned sequences to the maximum value on the target before switching.
+
+To keep a way back, pass `enable_reverse_replication` when you switch writes or traffic. Neki then streams each change on the target back to the source:
+
+```sql
+SELECT * FROM __neki.workflow_switch_traffic('reshard_events', '{"enable_reverse_replication": true}');
+SELECT * FROM __neki.workflow_reverse_traffic('reshard_events');   -- roll back, before workflow_complete
+```
+
+`workflow_reverse_reads` and `workflow_reverse_writes` reverse in stages. Name the original workflow. `workflow_complete` ends this rollback path. **Without reverse replication the source does not receive writes made after the switch** — don't plan to return traffic to it.
 
 ## Completing and source cleanup
 
@@ -65,4 +74,21 @@ A staged switch moves non-primary reads (`replica`/`rdonly`) first, then writes.
 
 ## Importing external Postgres
 
-External sources are **not** supported for Neki migration workflows during Platform Preview. Import offline: stop source writes, `pg_dump --format=custom --no-owner --no-privileges`, `pg_restore --no-owner --no-privileges --exit-on-error` into a fresh **unsharded** Neki database, `ANALYZE`, validate (row counts, checksums, representative queries, identity inserts, roles, TLS), then cut over. Afterwards use **Reshard** to shard the tables. Check source extensions against the profile's Extensions tab first. For help: migrations@planetscale.com.
+Two supported paths. Check source extensions against the profile's Extensions tab first. For help: migrations@planetscale.com.
+
+### Online import with an external shard (recommended for production)
+
+An **external shard** connects the Neki branch to a PostgreSQL 13+ source over TLS, or to a PlanetScale Postgres branch in the same organization. The application stays online, with a short pause in writes at the switch.
+
+1. Add the destination shards, then add the source under **Clusters** > **External shards** or with `pscale branch external-shard create` (`pscale` v0.367.0 or later).
+2. Update the data topology so the router sends queries for the imported tables to the external shard.
+3. Run `__neki.move_tables_create` with `"dry_run": true` and check its reverse replication findings. A passing dry run doesn't guarantee you can switch back. Then run it again without `dry_run`.
+4. Verify reads and writes on Neki as the application role, then point clients at Neki. The source still serves them until the switch.
+5. Once every stream is `streaming`, run a differ (see above), then `workflow_switch_traffic` with `enable_reverse_replication`.
+6. When rollback is no longer needed, run `workflow_complete`. Remove the external shard from the current data topology (`__neki.get_data_topology()`) before deleting it. An older copy can route queries back to the source.
+
+The source needs `wal_level = logical`, an import role that can replicate, and a primary key or a unique index on `NOT NULL` columns for each imported table. Reverse replication also needs that role to set `session_replication_role`. Every destination profile must be `PS-10` or larger. Don't change the schema of imported tables until the import is complete. See the [import overview](https://planetscale.com/docs/neki/imports/overview) for grants, network access, and provider guides.
+
+### Offline dump and restore
+
+Use this for small databases that can stop writes, or when Neki can't reach the source. Stop source writes, `pg_dump --format=custom --no-owner --no-privileges`, `pg_restore --no-owner --no-privileges --exit-on-error` into a fresh **unsharded** Neki database, `ANALYZE`, validate (row counts, checksums, representative queries, identity inserts, roles, TLS), then cut over. Afterwards use **Reshard** to shard the tables.
